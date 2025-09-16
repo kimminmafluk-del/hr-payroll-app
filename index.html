@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>ระบบจัดการเงินเดือนและวันหยุด</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Load config (provide window.__app_id, window.__firebase_config, window.__initial_auth_token) -->
+  <script src="./config.js"></script>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import {
+      getAuth, signInAnonymously, signInWithCustomToken,
+      onAuthStateChanged, signOut
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import {
+      getFirestore, doc, getDoc, addDoc, setDoc, onSnapshot,
+      collection, query, where, getDocs
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // ========= Global from config.js =========
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    // ========= State =========
+    let app, db, auth;
+    let loggedInUser = null;
+    let loggedInUserDepartment = null;
+    let allPublicLeaves = [];
+    let allAdvanceRequests = [];
+    let approvedAdvanceByUser = 0;
+    let allEmployees = {};
+
+    // ========= Hardcoded demo users (for demo only) =========
+    const hardcodedUsers = {
+      'suc@eyeyhaa': {
+        password: '123456',
+        employeeId: 'SUC001',
+        name: 'ชลลดา สิทธิมาตย์',
+        position: 'ADD',
+        department: 'ADMIN',
+        startDate: '2025-08-06',
+        baseSalary: 18000,
+        mealAllowanceRate: 100,
+        travelAllowance: 1000,
+        commission: 2500,
+        workingDays: 27,
+        miscellaneousFee: 50,
+        advanceDeduction: 0,
+        isPayslipVisible: true
+      },
+      'hr@eyeyhaa': {
+        password: '654321',
+        employeeId: 'HR001',
+        name: 'สมหญิง ใจดี',
+        position: 'ผู้จัดการ',
+        department: 'ฝ่ายบุคคล',
+        startDate: '2020-05-10',
+        baseSalary: 18000,
+        mealAllowanceRate: 100,
+        travelAllowance: 1000,
+        commission: 1000,
+        workingDays: 20,
+        miscellaneousFee: 0,
+        advanceDeduction: 0,
+        isPayslipVisible: true
+      }
+    };
+
+    // ========= Utils =========
+    const escapeHtml = (str) => {
+      if (typeof str !== 'string') return str;
+      return str.replace(/[&<>"'`=\/]/g, s => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','/':'&#x2F;','`':'&#x60;','=':'&#x3D;'
+      }[s]));
+    };
+
+    const monthNames = [
+      "มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน",
+      "กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"
+    ];
+
+    // ========= Modal =========
+    window.showModal = (message) => {
+      const modal = document.getElementById('modal');
+      const modalMessage = document.getElementById('modal-message');
+      modalMessage.textContent = message;
+      modal.classList.remove('hidden');
+    };
+    window.hideModal = () => {
+      document.getElementById('modal').classList.add('hidden');
+    };
+
+    // ========= Calendar Renderers =========
+    const renderCalendar = (month, year, publicLeaves) => {
+      const container = document.getElementById('calendar-days');
+      container.innerHTML = '';
+      const date = new Date(year, month, 1);
+      const firstDay = date.getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+
+      for (let i=0; i<firstDay; i++) {
+        const empty = document.createElement('div');
+        empty.className = 'p-2 text-center text-gray-400';
+        container.appendChild(empty);
+      }
+      for (let d=1; d<=daysInMonth; d++) {
+        const cell = document.createElement('div');
+        cell.className = 'p-2 text-center relative border rounded-md h-16 sm:h-20 flex flex-col items-center';
+        cell.innerHTML = `<span class="font-bold text-gray-800 text-sm sm:text-lg">${d}</span>`;
+        const dayStr = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+        const leavesOnDay = publicLeaves.filter(l => {
+          const s = new Date(l.startDate);
+          const e = new Date(l.endDate);
+          const cur = new Date(dayStr);
+          return cur >= s && cur <= e;
+        });
+        if (leavesOnDay.length > 0) {
+          const dots = document.createElement('div');
+          dots.className = 'absolute bottom-1 left-1 right-1 flex flex-row items-center justify-center space-x-0.5';
+          leavesOnDay.forEach(l => {
+            const dot = document.createElement('span');
+            dot.className = `w-2 h-2 rounded-full ${l.status==='pending'?'bg-yellow-500':'bg-gray-400'} border border-gray-100`;
+            dots.appendChild(dot);
+          });
+          cell.appendChild(dots);
+        }
+        container.appendChild(cell);
+      }
+    };
+
+    const renderCheckinCalendar = (userId, month, year, checkinData) => {
+      const container = document.getElementById('checkin-calendar-days');
+      container.innerHTML = '';
+      const date = new Date(year, month, 1);
+      const firstDay = date.getDay();
+      const daysInMonth = new Date(year, month + 1, 0).getDate();
+      const today = new Date();
+      const todayStr = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
+
+      document.getElementById('checkin-month-year').innerText = `${monthNames[month]} ${year}`;
+
+      for (let i=0; i<firstDay; i++) {
+        const empty = document.createElement('div');
+        empty.className = 'p-2 text-center text-gray-400';
+        container.appendChild(empty);
+      }
+      for (let d=1; d<=daysInMonth; d++) {
+        const cell = document.createElement('div');
+        cell.className = 'p-2 text-center relative border rounded-md h-16 sm:h-20 flex flex-col items-center';
+        cell.innerHTML = `<span class="font-bold text-gray-800 text-sm sm:text-lg">${d}</span>`;
+        const dayStr = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+        const dayData = checkinData[dayStr];
+
+        if (dayData) {
+          let status = '';
+          if (dayData.checkIn)  status += `<p class="text-xs text-green-500">เช็คอิน: ${escapeHtml(dayData.checkIn)}</p>`;
+          if (dayData.checkOut) status += `<p class="text-xs text-red-500">เช็คเอาท์: ${escapeHtml(dayData.checkOut)}</p>`;
+          cell.innerHTML += `<div class="mt-1 space-y-0.5">${status}</div>`;
+        }
+
+        if (dayStr === todayStr) {
+          const box = document.createElement('div');
+          box.className = 'mt-auto flex flex-col items-center space-y-1';
+          if (!dayData || !dayData.checkIn) {
+            box.innerHTML = `<button onclick="checkIn()" class="bg-green-500 text-white text-xs px-2 py-1 rounded-md">เช็คอิน</button>`;
+          } else if (!dayData.checkOut) {
+            box.innerHTML = `<button onclick="checkOut()" class="bg-red-500 text-white text-xs px-2 py-1 rounded-md">เช็คเอาท์</button>`;
+          }
+          cell.appendChild(box);
+        }
+        container.appendChild(cell);
+      }
+    };
+
+    // ========= Payroll Render =========
+    const renderPayroll = (userData) => {
+      const payrollDiv = document.getElementById('payroll-list');
+      const payslipMsg = document.getElementById('payslip-status-message');
+      const isPayslipVisible = !!userData.isPayslipVisible;
+
+      if (!isPayslipVisible) {
+        payslipMsg.classList.remove('hidden');
+        payrollDiv.classList.add('hidden');
+        return;
+      }
+      payslipMsg.classList.add('hidden');
+      payrollDiv.classList.remove('hidden');
+
+      const workingDays = userData.workingDays || 0;
+      const baseSalary = Number(userData.baseSalary)||0;
+      const mealRate   = Number(userData.mealAllowanceRate)||0;
+      const travel     = Number(userData.travelAllowance)||0;
+      const commission = Number(userData.commission)||0;
+      const penaltyWrongOps = Number(userData.miscellaneousFee)||0;
+
+      const mealAllowance = mealRate * workingDays;
+      const otDays = Math.max(0, workingDays - 25);
+      const otPay  = (baseSalary / 25) * otDays;
+
+      const totalIncome   = baseSalary + mealAllowance + travel + otPay + commission;
+      const totalDeduct   = approvedAdvanceByUser + penaltyWrongOps;
+      const netPay        = totalIncome - totalDeduct;
+
+      payrollDiv.innerHTML = `
+        <div class="space-y-2 text-gray-700">
+          <p><strong>1. ฐานเงินเดือน:</strong> ${baseSalary} บาท</p>
+          <p><strong>2. ค่าข้าว (${workingDays} วัน):</strong> ${mealAllowance} บาท</p>
+          <p><strong>3. ค่าเดินทาง:</strong> ${travel} บาท</p>
+          <p><strong>4. OT (${otDays} วัน):</strong> ${otPay} บาท</p>
+          <p><strong>5. ค่าคอมมิชชั่น:</strong> <span id="commission-display">${commission}</span> บาท</p>
+          <p class="text-red-600"><strong>6. รายการเบิกที่อนุมัติแล้ว:</strong> <span id="total-advance-deduction">${approvedAdvanceByUser}</span> บาท</p>
+          <p class="text-red-600"><strong>7. ค่าปรับทำรายการผิด:</strong> ${penaltyWrongOps} บาท</p>
+          <div class="pt-4 mt-4 border-t border-gray-300">
+            <p class="text-red-600 font-bold"><strong>8. รวมหัก:</strong> ${totalDeduct} บาท</p>
+            <p class="text-green-600 font-bold"><strong>9. รวมรายได้ทั้งหมด:</strong> ${totalIncome} บาท</p>
+            <p class="text-blue-600 font-bold text-xl"><strong>10. รายรับสุทธิ:</strong> ${netPay} บาท</p>
+          </div>
+        </div>
+      `;
+    };
+
+    window.showPayrollBreakdown = async () => {
+      const detail = document.getElementById('payroll-breakdown-details');
+      const btn = document.getElementById('show-breakdown-btn');
+      if (detail.classList.contains('hidden')) {
+        const userId = loggedInUser?.uid;
+        const userDocRef = doc(db, `artifacts/${appId}/users/${userId}/profile/data`);
+        const snap = await getDoc(userDocRef);
+        const u = snap.data() || {};
+
+        const workingDays = u.workingDays || 0;
+        const baseSalary  = Number(u.baseSalary)||0;
+        const mealRate    = Number(u.mealAllowanceRate)||0;
+        const travel      = Number(u.travelAllowance)||0;
+        const commission  = Number(u.commission)||0;
+        const penalty     = Number(u.miscellaneousFee)||0;
+
+        const meal = mealRate * workingDays;
+        const otDays = Math.max(0, workingDays - 25);
+        const otPay = (baseSalary/25) * otDays;
+
+        const totalIncome = baseSalary + meal + travel + otPay + commission;
+        const totalDeduct = approvedAdvanceByUser + penalty;
+        const net = totalIncome - totalDeduct;
+
+        detail.innerHTML = `
+          <div class="mt-6 p-4 bg-blue-50 rounded-lg border-l-4 border-blue-500">
+            <h4 class="font-semibold text-lg text-blue-800 mb-2">รายละเอียดการคำนวณ</h4>
+            <div class="space-y-2 text-sm text-gray-700">
+              <p><strong>- รายรับ:</strong></p>
+              <ul class="list-disc pl-6 space-y-1">
+                <li><strong>ฐานเงินเดือน:</strong> ${baseSalary.toFixed(2)} บาท</li>
+                <li><strong>ค่าข้าว:</strong> ${mealRate.toFixed(2)} × ${workingDays} = ${meal.toFixed(2)} บาท</li>
+                <li><strong>ค่าเดินทาง:</strong> ${travel.toFixed(2)} บาท</li>
+                <li><strong>OT:</strong> (${baseSalary.toFixed(2)} / 25) × ${otDays} = ${otPay.toFixed(2)} บาท</li>
+                <li><strong>ค่าคอมมิชชั่น:</strong> ${commission.toFixed(2)} บาท</li>
+                <li class="font-bold text-green-700"><strong>รวมรายรับทั้งหมด:</strong> ${totalIncome.toFixed(2)} บาท</li>
+              </ul>
+            </div>
+            <div class="space-y-2 text-sm text-gray-700 mt-4">
+              <p><strong>- รายการหัก:</strong></p>
+              <ul class="list-disc pl-6 space-y-1">
+                <li><strong>ยอดเบิกอนุมัติแล้ว:</strong> ${approvedAdvanceByUser.toFixed(2)} บาท</li>
+                <li><strong>ค่าปรับทำรายการผิด:</strong> ${penalty.toFixed(2)} บาท</li>
+                <li class="font-bold text-red-700"><strong>รวมหักทั้งหมด:</strong> ${totalDeduct.toFixed(2)} บาท</li>
+              </ul>
+            </div>
+            <div class="mt-4 pt-4 border-t border-blue-200 text-lg font-bold text-blue-800">
+              <p><strong>รายรับสุทธิ:</strong> ${totalIncome.toFixed(2)} - ${totalDeduct.toFixed(2)} = ${net.toFixed(2)} บาท</p>
+            </div>
+          </div>
+        `;
+        detail.classList.remove('hidden');
+        btn.innerText = 'ซ่อนรายละเอียดการคำนวณ';
+      } else {
+        detail.classList.add('hidden');
+        btn.innerText = 'แสดงรายละเอียดการคำนวณ';
+      }
+    };
+
+    // ========= Auth / Init =========
+    window.firebaseInit = async () => {
+      const loader = document.getElementById('loading-state');
+      if (!firebaseConfig || Object.keys(firebaseConfig).length === 0) {
+        console.error("Firebase config is missing.");
+        loader.querySelector('p').innerText = 'ไม่พบการตั้งค่า Firebase (เปิดไฟล์ config.js แล้วใส่ค่าจริง)';
+        return;
+      }
+      try {
+        app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+        onAuthStateChanged(auth, async (user) => {
+          loader.style.display = 'none';
+          if (user) {
+            loggedInUser = user;
+            const userId = user.uid;
+            const userDocRef = doc(db, `artifacts/${appId}/users/${userId}/profile/data`);
+            const snap = await getDoc(userDocRef);
+            if (!snap.exists()) {
+              console.error("Profile not found.");
+              showModal('เกิดข้อผิดพลาดในการดึงข้อมูล โปรดเข้าสู่ระบบใหม่');
+              await signOut(auth);
+              return;
+            }
+            const u = snap.data();
+            loggedInUserDepartment = u.department || null;
+
+            document.getElementById('login-section').style.display = 'none';
+            document.getElementById('main-app').style.display = 'block';
+            document.getElementById('user-id-display').innerText = u.employeeId || '';
+
+            const isHR = u.department === 'ฝ่ายบุคคล';
+            ['tab-hr','tab-approve-leave','tab-approve-advance','tab-advance-report']
+              .forEach(id => document.getElementById(id).classList.toggle('hidden', !isHR));
+
+            attachListeners(userId, u);
+          } else {
+            document.getElementById('main-app').style.display = 'none';
+            document.getElementById('login-section').style.display = 'block';
+          }
+        });
+      } catch (err) {
+        console.error('Firebase init error', err);
+        loader.querySelector('p').innerText = 'ไม่สามารถเชื่อมต่อ Firebase';
+      }
+    };
+
+    window.loginUser = async () => {
+      const employeeId = document.getElementById('employee-id').value.trim();
+      const password   = document.getElementById('password').value.trim();
+
+      const profile = hardcodedUsers[employeeId];
+      if (!profile || profile.password !== password) {
+        showModal('รหัสพนักงานหรือรหัสผ่านไม่ถูกต้อง');
+        return;
+      }
+      try {
+        if (initialAuthToken) {
+          await signInWithCustomToken(auth, initialAuthToken);
+        } else {
+          await signInAnonymously(auth);
+        }
+        const uid = auth.currentUser.uid;
+
+        const parentRef = doc(db, `artifacts/${appId}/users/${uid}`);
+        await setDoc(parentRef, {
+          name: profile.name,
+          department: profile.department,
+          position: profile.position,
+          employeeId: profile.employeeId,
+          isPayslipVisible: !!profile.isPayslipVisible,
+          updatedAt: new Date().toISOString()
+        }, { merge: true });
+
+        const fullRef = doc(db, `artifacts/${appId}/users/${uid}/profile/data`);
+        await setDoc(fullRef, profile, { merge: true });
+
+        showModal('เข้าสู่ระบบสำเร็จ');
+      } catch (e) {
+        console.error('Login error', e);
+        showModal('เข้าสู่ระบบไม่สำเร็จ');
+      }
+    };
+
+    window.logoutUser = async () => {
+      try {
+        await signOut(auth);
+        showModal('ออกจากระบบสำเร็จ');
+      } catch (e) {
+        console.error(e);
+        showModal('ไม่สามารถออกจากระบบได้');
+      }
+    };
+
+    function attachListeners(userId, userData) {
+      document.getElementById('employee-name').innerText = userData.name || '';
+      document.getElementById('employee-position').innerText = userData.position || '';
+      document.getElementById('employee-department').innerText = userData.department || '';
+      document.getElementById('employee-start-date').innerText = userData.startDate || '';
+
+      const publicLeaveCol = collection(db, `artifacts/${appId}/public/data/leave_requests_public`);
+      const advanceCol     = collection(db, `artifacts/${appId}/public/data/advance_requests_public`);
+      const attendanceCol  = collection(db, `artifacts/${appId}/public/data/attendance`);
+
+      const today = new Date();
+      let calMonth = today.getMonth();
+      let calYear  = today.getFullYear();
+      document.getElementById('calendar-month-year').innerText = `${monthNames[calMonth]} ${calYear}`;
+
+      onSnapshot(publicLeaveCol, (snap) => {
+        allPublicLeaves = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderCalendar(calMonth, calYear, allPublicLeaves);
+
+        const list = document.getElementById('leave-list');
+        list.innerHTML = '';
+        const mine = allPublicLeaves.filter(l => l.userId === userId);
+        if (!mine.length) {
+          list.innerHTML = '<p class="text-gray-500 text-center">ยังไม่มีคำขอวันหยุด</p>';
+        } else {
+          mine.forEach(l => {
+            const statusClass = l.status==='pending' ? 'bg-yellow-100 text-yellow-800'
+                              : l.status==='approved'? 'bg-green-100 text-green-800'
+                              : 'bg-red-100 text-red-800';
+            const item = document.createElement('div');
+            item.className = 'p-4 border-b border-gray-200';
+            item.innerHTML = `
+              <p class="text-gray-700"><strong>วันที่:</strong> ${escapeHtml(l.startDate)} ถึง ${escapeHtml(l.endDate)}</p>
+              <p class="text-gray-700"><strong>เหตุผล:</strong> ${escapeHtml(l.reason||'')}</p>
+              <p class="text-gray-700"><strong>สถานะ:</strong> <span class="inline-block rounded-full px-3 py-1 text-sm font-semibold ${statusClass}">
+              ${l.status==='pending'?'รออนุมัติ': (l.status==='approved'?'อนุมัติแล้ว':'ไม่อนุมัติ')}</span></p>`;
+            list.appendChild(item);
+          });
+        }
+        if (userData.department === 'ฝ่ายบุคคล') renderPendingLeaves(allPublicLeaves);
+      });
+
+      onSnapshot(advanceCol, (snap) => {
+        allAdvanceRequests = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        approvedAdvanceByUser = allAdvanceRequests
+          .filter(r => r.userId===userId && r.status==='approved')
+          .reduce((acc, r) => acc + (Number(r.amount)||0), 0);
+
+        const totalAdvEl = document.getElementById('total-advance-deduction');
+        if (totalAdvEl) totalAdvEl.innerText = approvedAdvanceByUser;
+
+        renderPayroll(userData);
+
+        if (userData.department === 'ฝ่ายบุคคล') {
+          renderPendingAdvanceRequests(allAdvanceRequests);
+          renderAdvanceReport(allAdvanceRequests);
+        }
+      });
+
+      const attDocRef = doc(attendanceCol, userId);
+      onSnapshot(attDocRef, (snap) => {
+        const data = snap.exists() ? snap.data() : {};
+        const now = new Date();
+        renderCheckinCalendar(userId, now.getMonth(), now.getFullYear(), data);
+      });
+
+      document.getElementById('prev-month').onclick = () => {
+        if (calMonth === 0) { calMonth = 11; calYear--; } else { calMonth--; }
+        document.getElementById('calendar-month-year').innerText = `${monthNames[calMonth]} ${calYear}`;
+        renderCalendar(calMonth, calYear, allPublicLeaves);
+      };
+      document.getElementById('next-month').onclick = () => {
+        if (calMonth === 11) { calMonth = 0; calYear++; } else { calMonth++; }
+        document.getElementById('calendar-month-year').innerText = `${monthNames[calMonth]} ${calYear}`;
+        renderCalendar(calMonth, calYear, allPublicLeaves);
+      };
+
+      renderPayroll(userData);
+      if (userData.department === 'ฝ่ายบุคคล') loadEmployeeData();
+    }
+
+    // Attendance
+    window.checkIn = async () => {
+      const userId = loggedInUser?.uid;
+      if (!userId) return showModal('โปรดเข้าสู่ระบบก่อน');
+      const now = new Date();
+      const dateStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+      const timeStr = now.toLocaleTimeString('th-TH');
+      const attRef = doc(db, `artifacts/${appId}/public/data/attendance`, userId);
+      try {
+        await setDoc(attRef, { [dateStr]: { date: dateStr, checkIn: timeStr, checkOut: null } }, { merge: true });
+        showModal('เช็คอินสำเร็จ!');
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการเช็คอิน');
+      }
+    };
+    window.checkOut = async () => {
+      const userId = loggedInUser?.uid;
+      if (!userId) return showModal('โปรดเข้าสู่ระบบก่อน');
+      const now = new Date();
+      const dateStr = `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-${String(now.getDate()).padStart(2,'0')}`;
+      const timeStr = now.toLocaleTimeString('th-TH');
+      const attRef = doc(db, `artifacts/${appId}/public/data/attendance`, userId);
+      try {
+        await setDoc(attRef, { [dateStr]: { checkOut: timeStr } }, { merge: true });
+        showModal('เช็คเอาท์สำเร็จ!');
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการเช็คเอาท์');
+      }
+    };
+
+    // Leave / Advance submit
+    window.submitLeaveRequest = async () => {
+      const startDate = (document.getElementById('leave-start-date').value || '').trim();
+      const endDate   = (document.getElementById('leave-end-date').value || '').trim();
+      const reason    = (document.getElementById('leave-reason').value || '').trim();
+      if (!startDate || !endDate || !reason) return showModal('กรุณากรอกข้อมูลให้ครบถ้วน');
+
+      const userId = loggedInUser?.uid;
+      const userName = document.getElementById('employee-name').innerText;
+      if (!userId) return showModal('โปรดเข้าสู่ระบบก่อน');
+
+      if (loggedInUserDepartment === 'ADMIN') {
+        const s = new Date(startDate);
+        const e = new Date(endDate);
+        const overlaps = allPublicLeaves.filter(l => {
+          if (l.status !== 'pending') return false;
+          const ls = new Date(l.startDate);
+          const le = new Date(l.endDate);
+          return s <= le && e >= ls;
+        });
+        if (overlaps.length >= 3) {
+          return showModal('ไม่สามารถยื่นคำขอในช่วงนี้ได้ เนื่องจากมีคำขอรออนุมัติครบ 3 คนแล้ว');
+        }
+      }
+
+      try {
+        await addDoc(collection(db, `artifacts/${appId}/public/data/leave_requests_public`), {
+          userId, userName, department: loggedInUserDepartment,
+          startDate, endDate, reason,
+          status: 'pending',
+          timestamp: new Date().toISOString()
+        });
+        showModal('ส่งคำขอวันหยุดสำเร็จแล้ว!');
+        document.getElementById('leave-form').reset();
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการส่งคำขอ');
+      }
+    };
+
+    window.submitAdvanceRequest = async () => {
+      const amount = Number(document.getElementById('advance-amount').value||0);
+      const reason = (document.getElementById('advance-reason').value||'').trim();
+      if (!amount || !reason) return showModal('กรุณากรอกข้อมูลให้ครบถ้วน');
+
+      const userId = loggedInUser?.uid;
+      const userName = document.getElementById('employee-name').innerText;
+      const department = document.getElementById('employee-department').innerText;
+      if (!userId) return showModal('โปรดเข้าสู่ระบบก่อน');
+
+      const day = new Date().getDate();
+      const payPeriod = day <= 15 ? 'รอบวันที่ 10' : 'รอบวันที่ 20';
+
+      try {
+        await addDoc(collection(db, `artifacts/${appId}/public/data/advance_requests_public`), {
+          userId, userName, department, amount, reason, payPeriod,
+          status: 'pending',
+          timestamp: new Date().toISOString()
+        });
+        showModal('ส่งคำขอเบิกเงินล่วงหน้าสำเร็จแล้ว!');
+        document.getElementById('advance-form').reset();
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการส่งคำขอเบิกเงินล่วงหน้า');
+      }
+    };
+
+    // HR Load/Approve/Edit
+    async function loadEmployeeData() {
+      const box = document.getElementById('employees-list');
+      box.innerHTML = '<p class="text-center text-gray-500">กำลังโหลดข้อมูล...</p>';
+      try {
+        const usersCol = collection(db, `artifacts/${appId}/users`);
+        const snaps = await getDocs(usersCol);
+        allEmployees = {};
+        const rows = [];
+        snaps.forEach(d => {
+          const base = d.data() || {};
+          if (!base.name) return;
+          allEmployees[d.id] = base;
+          const btnText  = base.isPayslipVisible ? 'ปิดสลิป' : 'แสดงสลิป';
+          const btnColor = base.isPayslipVisible ? 'bg-red-500 hover:bg-red-600' : 'bg-green-500 hover:bg-green-600';
+          rows.push(`
+            <div class="p-4 border-b border-gray-200 flex flex-col md:flex-row justify-between items-start md:items-center space-y-2 md:space-y-0">
+              <div>
+                <p class="font-semibold text-gray-800">${escapeHtml(base.name)}</p>
+                <p class="text-sm text-gray-600">${escapeHtml(base.department||'')} / ${escapeHtml(base.position||'')}</p>
+              </div>
+              <div class="flex space-x-2">
+                <button onclick="togglePayslipVisibility('${d.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white ${btnColor}">${btnText}</button>
+                <button onclick="editEmployee('${d.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white bg-blue-500 hover:bg-blue-600">แก้ไข</button>
+              </div>
+            </div>
+          `);
+        });
+        box.innerHTML = rows.length ? rows.join('') : '<p class="text-center text-gray-500">ไม่มีข้อมูลพนักงาน</p>';
+      } catch (e) {
+        console.error(e);
+        box.innerHTML = '<p class="text-center text-red-500">ไม่สามารถโหลดข้อมูลพนักงานได้</p>';
+      }
+    }
+    window.loadEmployeeData = loadEmployeeData;
+
+    function renderPendingLeaves(leaves) {
+      const box = document.getElementById('pending-leaves-list');
+      box.innerHTML = '';
+      const pend = leaves.filter(l => l.status==='pending');
+      if (!pend.length) {
+        box.innerHTML = '<p class="text-center text-gray-500">ไม่มีคำขอที่รอการอนุมัติ</p>';
+        return;
+      }
+      pend.forEach(l => {
+        const item = document.createElement('div');
+        item.className = 'p-4 border-b border-gray-200 flex flex-col md:flex-row justify-between items-start md:items-center space-y-2 md:space-y-0';
+        item.innerHTML = `
+          <div>
+            <p class="font-semibold text-gray-800">${escapeHtml(l.userName)} (${escapeHtml(l.department||'')})</p>
+            <p class="text-sm text-gray-600">วันที่: ${escapeHtml(l.startDate)} ถึง ${escapeHtml(l.endDate)}</p>
+            <p class="text-sm text-gray-600">เหตุผล: ${escapeHtml(l.reason||'')}</p>
+          </div>
+          <div class="flex space-x-2">
+            <button onclick="approveLeave('${l.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white bg-green-500 hover:bg-green-600">อนุมัติ</button>
+            <button onclick="rejectLeave('${l.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white bg-red-500 hover:bg-red-600">ไม่อนุมัติ</button>
+          </div>
+        `;
+        box.appendChild(item);
+      });
+    }
+    window.renderPendingLeaves = renderPendingLeaves;
+
+    function renderPendingAdvanceRequests(reqs) {
+      const box = document.getElementById('pending-advance-list');
+      box.innerHTML = '';
+      const pend = reqs.filter(r => r.status==='pending');
+      if (!pend.length) {
+        box.innerHTML = '<p class="text-center text-gray-500">ไม่มีคำขอเบิกเงินล่วงหน้า</p>';
+        return;
+      }
+      pend.forEach(r => {
+        const item = document.createElement('div');
+        item.className = 'p-4 border-b border-gray-200 flex flex-col md:flex-row justify-between items-start md:items-center space-y-2 md:space-y-0';
+        item.innerHTML = `
+          <div>
+            <p class="font-semibold text-gray-800">${escapeHtml(r.userName)} (${escapeHtml(r.department||'')})</p>
+            <p class="text-sm text-gray-600">จำนวน: ${Number(r.amount)||0} บาท</p>
+            <p class="text-sm text-gray-600">เหตุผล: ${escapeHtml(r.reason||'')}</p>
+            <p class="text-sm text-gray-600">รอบการเบิก: ${escapeHtml(r.payPeriod||'')}</p>
+          </div>
+          <div class="flex space-x-2">
+            <button onclick="approveAdvance('${r.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white bg-green-500 hover:bg-green-600">อนุมัติ</button>
+            <button onclick="rejectAdvance('${r.id}')" class="px-3 py-1 text-sm font-medium rounded-md text-white bg-red-500 hover:bg-red-600">ไม่อนุมัติ</button>
+          </div>
+        `;
+        box.appendChild(item);
+      });
+    }
+    window.renderPendingAdvanceRequests = renderPendingAdvanceRequests;
+
+    function renderAdvanceReport(reqs) {
+      const box = document.getElementById('advance-report-list');
+      box.innerHTML = '';
+      const approved = reqs.filter(r => r.status==='approved');
+      if (!approved.length) {
+        box.innerHTML = '<p class="text-center text-gray-500">ไม่มีรายการเบิกเงินล่วงหน้า</p>';
+        return;
+      }
+      const byUser = {};
+      approved.forEach(r => {
+        const uid = r.userId;
+        if (!byUser[uid]) {
+          byUser[uid] = { userName: r.userName, department: r.department, period10: 0, period20: 0, total: 0 };
+        }
+        if (r.payPeriod === 'รอบวันที่ 10') byUser[uid].period10 += Number(r.amount)||0;
+        if (r.payPeriod === 'รอบวันที่ 20') byUser[uid].period20 += Number(r.amount)||0;
+        byUser[uid].total += Number(r.amount)||0;
+      });
+
+      let html = `
+        <table class="min-w-full divide-y divide-gray-200 shadow-md rounded-lg overflow-hidden">
+          <thead class="bg-gray-200">
+            <tr>
+              <th class="px-6 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">ชื่อพนักงาน</th>
+              <th class="px-6 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">แผนก</th>
+              <th class="px-6 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">ยอดเบิก<br>รอบวันที่ 10</th>
+              <th class="px-6 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">ยอดเบิก<br>รอบวันที่ 20</th>
+              <th class="px-6 py-3 text-left text-xs font-semibold text-gray-700 uppercase tracking-wider">ยอดรวมทั้งหมด</th>
+            </tr>
+          </thead>
+          <tbody class="bg-white divide-y divide-gray-200">
+      `;
+      Object.keys(byUser).forEach(uid => {
+        const d = byUser[uid];
+        html += `
+          <tr>
+            <td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">${escapeHtml(d.userName||'')}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${escapeHtml(d.department||'')}</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${d.period10} บาท</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm text-gray-500">${d.period20} บาท</td>
+            <td class="px-6 py-4 whitespace-nowrap text-sm font-semibold text-blue-600">${d.total} บาท</td>
+          </tr>
+        `;
+      });
+      html += `</tbody></table>`;
+      box.innerHTML = html;
+    }
+    window.renderAdvanceReport = renderAdvanceReport;
+
+    window.approveLeave = async (id) => {
+      const ref = doc(db, `artifacts/${appId}/public/data/leave_requests_public`, id);
+      try { await setDoc(ref, { status: 'approved' }, { merge: true }); showModal('อนุมัติคำขอวันหยุดสำเร็จแล้ว'); }
+      catch(e){ console.error(e); showModal('เกิดข้อผิดพลาดในการอนุมัติ'); }
+    };
+    window.rejectLeave = async (id) => {
+      const ref = doc(db, `artifacts/${appId}/public/data/leave_requests_public`, id);
+      try { await setDoc(ref, { status: 'rejected' }, { merge: true }); showModal('ไม่อนุมัติคำขอวันหยุดสำเร็จแล้ว'); }
+      catch(e){ console.error(e); showModal('เกิดข้อผิดพลาดในการไม่อนุมัติ'); }
+    };
+    window.approveAdvance = async (id) => {
+      const ref = doc(db, `artifacts/${appId}/public/data/advance_requests_public`, id);
+      try { await setDoc(ref, { status: 'approved' }, { merge: true }); showModal('อนุมัติการเบิกเงินล่วงหน้าสำเร็จแล้ว'); }
+      catch(e){ console.error(e); showModal('เกิดข้อผิดพลาดในการอนุมัติ'); }
+    };
+    window.rejectAdvance = async (id) => {
+      const ref = doc(db, `artifacts/${appId}/public/data/advance_requests_public`, id);
+      try { await setDoc(ref, { status: 'rejected' }, { merge: true }); showModal('ไม่อนุมัติการเบิกเงินล่วงหน้าสำเร็จแล้ว'); }
+      catch(e){ console.error(e); showModal('เกิดข้อผิดพลาดในการไม่อนุมัติ'); }
+    };
+
+    window.togglePayslipVisibility = async (userId) => {
+      const summaryRef = doc(db, `artifacts/${appId}/users/${userId}`);
+      try {
+        const profileRef = doc(db, `artifacts/${appId}/users/${userId}/profile/data`);
+        const snap = await getDoc(profileRef);
+        if (!snap.exists()) return showModal('ไม่พบข้อมูลพนักงาน');
+        const current = !!snap.data().isPayslipVisible;
+        await setDoc(profileRef, { isPayslipVisible: !current }, { merge: true });
+        await setDoc(summaryRef, { isPayslipVisible: !current, updatedAt: new Date().toISOString() }, { merge: true });
+        showModal(`${current?'ปิด':'แสดง'}สลิปเงินเดือนของพนักงานเรียบร้อยแล้ว`);
+        loadEmployeeData();
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการดำเนินการ');
+      }
+    };
+
+    window.editEmployee = async (userId) => {
+      const ref = doc(db, `artifacts/${appId}/users/${userId}/profile/data`);
+      const snap = await getDoc(ref);
+      if (!snap.exists()) return showModal('ไม่พบข้อมูลพนักงาน');
+
+      const d = snap.data();
+      document.getElementById('hr-form-title').innerText = 'แก้ไขข้อมูลพนักงาน';
+      document.getElementById('hr-form-submit-btn').innerText = 'บันทึกการแก้ไข';
+      document.getElementById('hr-form-user-id').value = userId;
+
+      document.getElementById('hr-form-employee-id').value = d.employeeId || '';
+      document.getElementById('hr-form-password').value   = d.password || '';
+      document.getElementById('hr-form-name').value       = d.name || '';
+      document.getElementById('hr-form-position').value   = d.position || '';
+      document.getElementById('hr-form-department').value = d.department || '';
+      document.getElementById('hr-form-start-date').value = d.startDate || '';
+      document.getElementById('hr-form-base-salary').value= d.baseSalary || 0;
+      document.getElementById('hr-form-meal-allowance-rate').value = d.mealAllowanceRate || 0;
+      document.getElementById('hr-form-travel-allowance').value = d.travelAllowance || 0;
+      document.getElementById('hr-form-commission').value = d.commission || 0;
+      document.getElementById('hr-form-working-days').value = d.workingDays || 0;
+      document.getElementById('hr-form-miscellaneous-fee').value = d.miscellaneousFee || 0;
+      document.getElementById('hr-form-advance-deduction').value = d.advanceDeduction || 0;
+      document.getElementById('hr-form-payslip-visible').checked = !!d.isPayslipVisible;
+
+      document.getElementById('hr-form-section').scrollIntoView({behavior:'smooth'});
+    };
+
+    window.submitHrForm = async () => {
+      const f = document.getElementById('hr-form');
+      const id = document.getElementById('hr-form-user-id').value.trim();
+      const data = {
+        employeeId: document.getElementById('hr-form-employee-id').value.trim(),
+        password: document.getElementById('hr-form-password').value.trim(),
+        name: document.getElementById('hr-form-name').value.trim(),
+        position: document.getElementById('hr-form-position').value.trim(),
+        department: document.getElementById('hr-form-department').value.trim(),
+        startDate: document.getElementById('hr-form-start-date').value.trim(),
+        baseSalary: Number(document.getElementById('hr-form-base-salary').value||0),
+        mealAllowanceRate: Number(document.getElementById('hr-form-meal-allowance-rate').value||0),
+        travelAllowance: Number(document.getElementById('hr-form-travel-allowance').value||0),
+        commission: Number(document.getElementById('hr-form-commission').value||0),
+        workingDays: Number(document.getElementById('hr-form-working-days').value||0),
+        miscellaneousFee: Number(document.getElementById('hr-form-miscellaneous-fee').value||0),
+        advanceDeduction: Number(document.getElementById('hr-form-advance-deduction').value||0),
+        isPayslipVisible: !!document.getElementById('hr-form-payslip-visible').checked
+      };
+
+      if (!data.employeeId || !data.password || !data.name) {
+        return showModal('กรุณากรอกข้อมูลที่จำเป็นให้ครบถ้วน');
+      }
+
+      try {
+        if (id) {
+          const profileRef = doc(db, `artifacts/${appId}/users/${id}/profile/data`);
+          await setDoc(profileRef, data, { merge: true });
+          const summaryRef = doc(db, `artifacts/${appId}/users/${id}`);
+          await setDoc(summaryRef, {
+            name: data.name,
+            department: data.department,
+            position: data.position,
+            employeeId: data.employeeId,
+            isPayslipVisible: data.isPayslipVisible,
+            updatedAt: new Date().toISOString()
+          }, { merge: true });
+          showModal('แก้ไขข้อมูลพนักงานสำเร็จ');
+        } else {
+          const gen = crypto.randomUUID();
+          await setDoc(doc(db, `artifacts/${appId}/users/${gen}`), {
+            name: data.name,
+            department: data.department,
+            position: data.position,
+            employeeId: data.employeeId,
+            isPayslipVisible: data.isPayslipVisible,
+            updatedAt: new Date().toISOString()
+          }, { merge: true });
+          await setDoc(doc(db, `artifacts/${appId}/users/${gen}/profile/data`), data, { merge: true });
+          showModal('เพิ่มข้อมูลพนักงานใหม่สำเร็จ');
+        }
+        f.reset();
+        document.getElementById('hr-form-user-id').value = '';
+        loadEmployeeData();
+      } catch (e) {
+        console.error(e);
+        showModal('เกิดข้อผิดพลาดในการบันทึกข้อมูล');
+      }
+    };
+
+    // ========= Tabs =========
+    function switchTab(which) {
+      const tabs = ['employee-info','payroll','leave','advance','hr','approve-leave','approve-advance','advance-report'];
+      tabs.forEach(t => {
+        document.getElementById(`section-${t}`)?.classList.add('hidden');
+        document.getElementById(`tab-${t}`)?.classList.remove('border-blue-500','text-blue-600');
+      });
+      document.getElementById(`section-${which}`)?.classList.remove('hidden');
+      document.getElementById(`tab-${which}`)?.classList.add('border-blue-500','text-blue-600');
+      if (which==='hr') loadEmployeeData();
+      if (which==='advance-report') renderAdvanceReport(allAdvanceRequests);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      window.firebaseInit();
+      document.getElementById('tab-employee-info').onclick = () => switchTab('employee-info');
+      document.getElementById('tab-payroll').onclick       = () => switchTab('payroll');
+      document.getElementById('tab-leave').onclick         = () => switchTab('leave');
+      document.getElementById('tab-advance').onclick       = () => switchTab('advance');
+      document.getElementById('tab-hr').onclick            = () => switchTab('hr');
+      document.getElementById('tab-approve-leave').onclick   = () => switchTab('approve-leave');
+      document.getElementById('tab-approve-advance').onclick = () => switchTab('approve-advance');
+      document.getElementById('tab-advance-report').onclick  = () => switchTab('advance-report');
+      switchTab('employee-info');
+    });
+  </script>
+</head>
+<body class="bg-gray-100 font-sans p-4 flex flex-col items-center">
+
+  <!-- Loading -->
+  <div id="loading-state" class="flex flex-col items-center justify-center h-screen w-full">
+    <div class="animate-spin rounded-full h-16 w-16 border-t-2 border-b-2 border-blue-500"></div>
+    <p class="mt-4 text-gray-600">กำลังเชื่อมต่อ...</p>
+  </div>
+
+  <!-- Login -->
+  <div id="login-section" class="hidden w-full max-w-sm bg-white rounded-xl shadow-lg p-6 space-y-6 flex flex-col items-center">
+    <h1 class="text-3xl font-bold text-gray-800 text-center">เข้าสู่ระบบ</h1>
+    <form id="login-form" class="w-full space-y-4">
+      <div>
+        <label for="employee-id" class="block text-sm font-medium text-gray-700">รหัสพนักงาน</label>
+        <input id="employee-id" type="text" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 p-2" placeholder="suc@eyeyhaa">
+      </div>
+      <div>
+        <label for="password" class="block text-sm font-medium text-gray-700">รหัสผ่าน 6 หลัก</label>
+        <input id="password" type="password" maxlength="6" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 p-2" placeholder="******">
+      </div>
+      <button type="button" onclick="loginUser()" class="w-full flex justify-center py-3 px-4 rounded-md text-lg font-semibold text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500">เข้าสู่ระบบ</button>
+    </form>
+  </div>
+
+  <!-- App -->
+  <div id="main-app" class="hidden w-full max-w-6xl bg-white rounded-xl shadow-lg p-6 space-y-8">
+    <div class="flex flex-col sm:flex-row justify-between items-center border-b pb-4 mb-4">
+      <h1 class="text-3xl font-bold text-gray-800 mb-2 sm:mb-0">ระบบพนักงาน</h1>
+      <div class="flex items-center space-x-4">
+        <div class="text-gray-600 text-sm">รหัสผู้ใช้: <span id="user-id-display" class="font-mono text-xs text-blue-500"></span></div>
+        <button onclick="logoutUser()" class="px-4 py-2 text-sm font-medium rounded-md text-white bg-red-500 hover:bg-red-600">ออกจากระบบ</button>
+      </div>
+    </div>
+
+    <!-- Tabs -->
+    <div class="flex flex-wrap gap-2 sm:gap-0 justify-center border-b-2 border-gray-200">
+      <button id="tab-employee-info" class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500">ข้อมูลพนักงาน</button>
+      <button id="tab-payroll"       class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500">ข้อมูลเงินเดือน</button>
+      <button id="tab-leave"         class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500">วันหยุด</button>
+      <button id="tab-advance"       class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500">เบิกเงินล่วงหน้า</button>
+      <button id="tab-hr"            class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500 hidden">จัดการข้อมูลพนักงาน</button>
+      <button id="tab-approve-leave"   class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500 hidden">อนุมัติวันหยุด</button>
+      <button id="tab-approve-advance" class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500 hidden">อนุมัติเบิกเงิน</button>
+      <button id="tab-advance-report"  class="py-2 px-4 sm:px-6 text-base sm:text-lg font-medium text-gray-700 border-b-4 border-transparent hover:border-blue-500 hidden">รายงานยอดเบิก</button>
+    </div>
+
+    <!-- Section: Employee Info -->
+    <div id="section-employee-info" class="tab-section">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">ข้อมูลส่วนตัว</h2>
+      <div class="bg-gray-50 rounded-lg p-6 space-y-4">
+        <p class="text-gray-700"><strong>ชื่อ-นามสกุล:</strong> <span id="employee-name"></span></p>
+        <p class="text-gray-700"><strong>แผนก/ตำแหน่ง:</strong> <span id="employee-department"></span> / <span id="employee-position"></span></p>
+        <p class="text-gray-700"><strong>วันเริ่มงาน:</strong> <span id="employee-start-date"></span></p>
+      </div>
+
+      <h2 class="text-2xl font-semibold text-gray-700 mt-8 mb-4">สถานะการเข้างาน</h2>
+      <div class="bg-gray-50 rounded-lg p-4 shadow">
+        <div class="flex items-center justify-between mb-4">
+          <h3 id="checkin-month-year" class="text-lg font-semibold text-gray-800"></h3>
+        </div>
+        <div class="grid grid-cols-7 gap-1 text-center font-semibold text-gray-500">
+          <span>อา.</span><span>จ.</span><span>อ.</span><span>พ.</span><span>พฤ.</span><span>ศ.</span><span>ส.</span>
+        </div>
+        <div id="checkin-calendar-days" class="grid grid-cols-7 gap-1 mt-2"></div>
+      </div>
+    </div>
+
+    <!-- Section: Payroll -->
+    <div id="section-payroll" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">ข้อมูลเงินเดือน</h2>
+      <div id="payroll-details" class="bg-gray-50 rounded-lg p-6 space-y-4">
+        <p id="payslip-status-message" class="text-center text-gray-500 hidden">สลิปเงินเดือนยังไม่พร้อมใช้งาน กรุณาติดต่อฝ่ายบุคคล</p>
+        <div id="payroll-list" class="max-h-96 overflow-y-auto hidden"></div>
+        <button id="show-breakdown-btn" onclick="showPayrollBreakdown()" class="w-full flex justify-center py-2 px-4 rounded-md text-sm font-semibold text-white bg-gray-500 hover:bg-gray-600">แสดงรายละเอียดการคำนวณ</button>
+        <div id="payroll-breakdown-details" class="hidden"></div>
+      </div>
+    </div>
+
+    <!-- Section: Leave -->
+    <div id="section-leave" class="tab-section hidden">
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div class="bg-gray-50 rounded-lg p-4 shadow">
+          <div class="flex items-center justify-between mb-4">
+            <button id="prev-month" class="p-2 rounded-full hover:bg-gray-200">
+              <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7"/></svg>
+            </button>
+            <h3 id="calendar-month-year" class="text-lg font-semibold text-gray-800"></h3>
+            <button id="next-month" class="p-2 rounded-full hover:bg-gray-200">
+              <svg class="w-6 h-6 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
+            </button>
+          </div>
+          <div class="grid grid-cols-7 gap-1 text-center font-semibold text-gray-500">
+            <span>อา.</span><span>จ.</span><span>อ.</span><span>พ.</span><span>พฤ.</span><span>ศ.</span><span>ส.</span>
+          </div>
+          <div id="calendar-days" class="grid grid-cols-7 gap-1 mt-2"></div>
+        </div>
+
+        <div class="bg-gray-50 rounded-lg p-6 shadow space-y-4">
+          <h2 class="text-2xl font-semibold text-gray-700">ยื่นคำขอวันหยุด</h2>
+          <form id="leave-form" class="space-y-4">
+            <div>
+              <label for="leave-start-date" class="block text-sm font-medium text-gray-700">วันที่เริ่มต้น</label>
+              <input id="leave-start-date" type="date" class="mt-1 block w-full rounded-md border-gray-300 p-2">
+            </div>
+            <div>
+              <label for="leave-end-date" class="block text-sm font-medium text-gray-700">วันที่สิ้นสุด</label>
+              <input id="leave-end-date" type="date" class="mt-1 block w-full rounded-md border-gray-300 p-2">
+            </div>
+            <div>
+              <label for="leave-reason" class="block text-sm font-medium text-gray-700">เหตุผล</label>
+              <textarea id="leave-reason" rows="3" class="mt-1 block w-full rounded-md border-gray-300 p-2"></textarea>
+            </div>
+            <button type="button" onclick="submitLeaveRequest()" class="w-full flex justify-center py-3 px-4 rounded-md text-lg font-semibold text-white bg-blue-600 hover:bg-blue-700">ส่งคำขอวันหยุด</button>
+          </form>
+        </div>
+      </div>
+
+      <h2 class="text-2xl font-semibold text-gray-700 mt-8 mb-4">สถานะคำขอวันหยุดของคุณ</h2>
+      <div id="leave-list" class="bg-gray-50 rounded-lg p-4 max-h-96 overflow-y-auto"></div>
+    </div>
+
+    <!-- Section: Advance -->
+    <div id="section-advance" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">เบิกเงินล่วงหน้า</h2>
+      <div class="bg-gray-50 rounded-lg p-6 shadow space-y-4">
+        <form id="advance-form" class="space-y-4">
+          <div>
+            <label for="advance-amount" class="block text-sm font-medium text-gray-700">จำนวนเงินที่ต้องการเบิก</label>
+            <input id="advance-amount" type="number" class="mt-1 block w-full rounded-md border-gray-300 p-2" placeholder="เช่น 1000">
+          </div>
+          <div>
+            <label for="advance-reason" class="block text-sm font-medium text-gray-700">เหตุผลในการเบิก</label>
+            <textarea id="advance-reason" rows="3" class="mt-1 block w-full rounded-md border-gray-300 p-2"></textarea>
+          </div>
+          <button type="button" onclick="submitAdvanceRequest()" class="w-full flex justify-center py-3 px-4 rounded-md text-lg font-semibold text-white bg-blue-600 hover:bg-blue-700">ส่งคำขอเบิกเงิน</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- Section: HR Manage -->
+    <div id="section-hr" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">จัดการข้อมูลพนักงาน</h2>
+      <div id="employees-list" class="bg-gray-50 rounded-lg p-4"></div>
+
+      <div id="hr-form-section" class="mt-8 bg-gray-50 rounded-lg p-6">
+        <h3 id="hr-form-title" class="text-xl font-semibold text-gray-800 mb-4">เพิ่ม/แก้ไขข้อมูลพนักงาน</h3>
+        <input type="hidden" id="hr-form-user-id" />
+        <form id="hr-form" class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label class="block text-sm font-medium text-gray-700">Employee ID</label>
+            <input id="hr-form-employee-id" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">Password</label>
+            <input id="hr-form-password" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div class="md:col-span-2">
+            <label class="block text-sm font-medium text-gray-700">ชื่อ-นามสกุล</label>
+            <input id="hr-form-name" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ตำแหน่ง</label>
+            <input id="hr-form-position" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">แผนก</label>
+            <input id="hr-form-department" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">วันเริ่มงาน (YYYY-MM-DD)</label>
+            <input id="hr-form-start-date" class="mt-1 w-full border rounded p-2">
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ฐานเงินเดือน</label>
+            <input id="hr-form-base-salary" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ค่าข้าว/วัน</label>
+            <input id="hr-form-meal-allowance-rate" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ค่าเดินทาง</label>
+            <input id="hr-form-travel-allowance" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ค่าคอมมิชชั่น</label>
+            <input id="hr-form-commission" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">จำนวนวันทำงาน</label>
+            <input id="hr-form-working-days" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">ค่าปรับทำรายการผิด</label>
+            <input id="hr-form-miscellaneous-fee" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-gray-700">Advance (ไม่ใช้คำนวณจริง)</label>
+            <input id="hr-form-advance-deduction" type="number" class="mt-1 w-full border rounded p-2">
+          </div>
+          <div class="flex items-center space-x-2">
+            <input id="hr-form-payslip-visible" type="checkbox">
+            <label for="hr-form-payslip-visible" class="text-sm text-gray-700">แสดงสลิปเงินเดือน</label>
+          </div>
+
+          <div class="md:col-span-2">
+            <button type="button" id="hr-form-submit-btn" onclick="submitHrForm()" class="mt-2 px-4 py-2 rounded bg-blue-600 hover:bg-blue-700 text-white font-semibold">บันทึก</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Section: Approve Leave -->
+    <div id="section-approve-leave" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">อนุมัติคำขอวันหยุด</h2>
+      <div id="pending-leaves-list" class="bg-gray-50 rounded-lg p-4"></div>
+    </div>
+
+    <!-- Section: Approve Advance -->
+    <div id="section-approve-advance" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">อนุมัติคำขอเบิกเงินล่วงหน้า</h2>
+      <div id="pending-advance-list" class="bg-gray-50 rounded-lg p-4"></div>
+    </div>
+
+    <!-- Section: Advance Report -->
+    <div id="section-advance-report" class="tab-section hidden">
+      <h2 class="text-2xl font-semibold text-gray-700 mb-4">รายงานยอดเบิก</h2>
+      <div id="advance-report-list" class="bg-gray-50 rounded-lg p-4"></div>
+    </div>
+  </div>
+
+  <!-- Modal -->
+  <div id="modal" class="hidden fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+    <div class="bg-white rounded-xl shadow-xl p-6 w-full max-w-sm">
+      <h3 class="text-lg font-semibold text-gray-800">แจ้งเตือน</h3>
+      <p id="modal-message" class="mt-2 text-gray-700"></p>
+      <div class="mt-4 text-right">
+        <button onclick="hideModal()" class="px-4 py-2 rounded bg-blue-600 hover:bg-blue-700 text-white">ตกลง</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
